@@ -1,0 +1,16 @@
+# Secrets, certificates, and private keys (never commit!)
+*.pem
+*.crt
+*.cer
+*.der
+*.key
+*.p12
+*.pfx
+certs/*.pem
+certs/*.crt
+certs/*.cer
+certs/*.der
+certs/*.key
+secrets/
+**/mqtt_ca_cert.h
+**/mqtt_ca_cert_generated.h

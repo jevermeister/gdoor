@@ -4,3 +4,21 @@
 .vscode/launch.json
 .vscode/ipch
 .vscode
+
+# Secrets, certificates, and generated CA headers (never commit!)
+*.crt
+*.pem
+*.cer
+*.der
+*.key
+*.p12
+*.pfx
+certs/*.crt
+certs/*.pem
+certs/*.cer
+certs/*.der
+certs/*.key
+src/mqtt_ca_cert.h
+src/mqtt_ca_cert_generated.h
+include/mqtt_ca_cert.h
+secrets/

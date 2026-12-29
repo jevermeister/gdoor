@@ -38,6 +38,9 @@ boolean parse(String  &input) {
     } else if(input == "*normal") {
         debug = false;
         return true;
+    } else if(input == "*clearwebauth") {
+        WIFI_HELPER::clear_web_password();
+        return true;
     }
     return false;
 }
@@ -67,6 +70,8 @@ void setup() {
     WIFI_HELPER::setup();
     MQTT_HELPER::setup(WIFI_HELPER::mqtt_server(),
                        WIFI_HELPER::mqtt_port(),
+                       WIFI_HELPER::mqtt_tls(),
+                       WIFI_HELPER::ha_discovery(),
                        WIFI_HELPER::mqtt_user(),
                        WIFI_HELPER::mqtt_password(),
                        WIFI_HELPER::mqtt_topic_bus_tx(),
@@ -100,22 +105,31 @@ void loop() {
         GDOOR_DATA_PROTOCOL busmessage = GDOOR_DATA_PROTOCOL(rx_data);
         output(busmessage, mqtt_topic_bus_rx);
         JSONDEBUG("Output bus data via Serial and MQTT, done");
-        // Output idle message after bus message, to reset values so that
-        //home automation can trigger again
-        output(gdoor_data_idle, mqtt_topic_bus_rx, true);
+        // Output idle message after published bus message, to reset values so that
+        // home automation can trigger again
+        if (debug || rx_data->valid) {
+            output(gdoor_data_idle, mqtt_topic_bus_rx, true);
+        }
 
     } else if (!GDOOR::active()) { // Neither RX nor TX active,
         String str_received("");
+        bool from_serial = false;
         if (Serial.available() > 0) { // let's check the serial port if something is in buffer
-            str_received = Serial.readString();
+            str_received = Serial.readStringUntil('\n');
+            if (str_received.length() > (MAX_WORDLEN * 2 + 16)) {
+                str_received = "";
+            }
+            from_serial = true;
         } else {
             str_received = MQTT_HELPER::receive();
         }
         str_received.trim();    
 
         if(str_received.length() > 0) {
-            if(!parse(str_received)) { //Check if received string is a command
-                GDOOR::send(str_received); // Send to bus if it is not a command
+            if(from_serial && parse(str_received)) { // Serial-only commands (*debug/*normal)
+                // handled
+            } else {
+                GDOOR::send(str_received); // Send to bus if it is not a serial command
                 JSONDEBUG("Send: ");
                 JSONDEBUG(str_received);
             }

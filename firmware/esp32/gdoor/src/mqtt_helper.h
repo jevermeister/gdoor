@@ -1,4 +1,3 @@
-
 /* 
  * This file is part of the GDoor distribution (https://github.com/gdoor-org).
  * Copyright (c) 2024 GDoor authors.
@@ -31,14 +30,14 @@ class MQTT_PRINTER : public Print { // Class/Struct to collect bus related infos
         MQTT_PRINTER(MQTTClient *mqttClient);
 
         void publish(const char *topic);
-        size_t write(uint8_t byte);
+        size_t write(uint8_t byte) override;
         char* read();
 };
 
 namespace MQTT_HELPER { //Namespace as we can only use it once
     extern MQTT_PRINTER printer;
 
-    void setup(const char* server, int port, const char* username, const char* pw, const char* rx_topic, const char* tx_topic);
+    void setup(const char* server, int port, bool use_tls, bool enable_ha_discovery, const char* username, const char* pw, const char* rx_topic, const char* tx_topic);
     String& receive();
     void loop();
     bool isNewConnection();

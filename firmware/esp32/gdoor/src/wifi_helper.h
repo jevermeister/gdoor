@@ -24,11 +24,15 @@ namespace WIFI_HELPER { //Namespace as we can only use it once
     void setup();
     const char* mqtt_server();
     int mqtt_port();
+    bool mqtt_tls();
     const char* mqtt_user();
     const char* mqtt_password();
     const char* mqtt_topic_bus_rx();
     const char* mqtt_topic_bus_tx();
+    bool ha_discovery();
     bool debug();
+    bool web_auth_enabled();
+    void clear_web_password();
     uint8_t rx_pin();
     float rx_sensitivity();
 };

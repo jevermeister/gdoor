@@ -101,7 +101,7 @@ class GDOOR():
                             if value in elem["choices"]:
                                 value += " " + elem["choices"][value]
                             else:
-                                value += " UNKOWN"
+                                value += " UNKNOWN"
                             details += f"\n{name}: {value}"
 
                         if elem["type"] == "uint":
