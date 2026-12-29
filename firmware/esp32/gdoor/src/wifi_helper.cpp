@@ -17,6 +17,7 @@
 #include "defines.h"
 #include "wifi_helper.h"
 #include <esp_wifi.h>
+#include <WebServer.h>
 #include <WiFiManager.h>
 #include <LittleFS.h>
 #include "printer_helper.h"

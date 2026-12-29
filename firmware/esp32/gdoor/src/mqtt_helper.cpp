@@ -20,7 +20,7 @@
 #include "gdoor_data.h"
 #include <MQTT.h>
 #include <WiFi.h>
-#include <WiFiClientSecure.h>
+#include <NetworkClientSecure.h>
 #include <LittleFS.h>
 #include <atomic>
 #include <cctype>
@@ -96,7 +96,7 @@ char* MQTT_PRINTER::read() {
 
 namespace MQTT_HELPER { //Namespace as we can only use it once
     WiFiClient plainClient;
-    WiFiClientSecure* secureClient = nullptr;
+    NetworkClientSecure* secureClient = nullptr;
     MQTTClient mqttClient(MQTT_READ_BUF_SIZE, MQTT_WRITE_BUF_SIZE);
 
     char broker_host[MQTT_SERVER_MAX_LEN + 1] = {};
@@ -469,10 +469,10 @@ namespace MQTT_HELPER { //Namespace as we can only use it once
 
         if (tls_enabled) {
             if (secureClient == nullptr) {
-                secureClient = new (std::nothrow) WiFiClientSecure();
+                secureClient = new (std::nothrow) NetworkClientSecure();
             }
             if (secureClient == nullptr) {
-                JSONPRINT("ERROR: Out of memory allocating WiFiClientSecure");
+                JSONPRINT("ERROR: Out of memory allocating NetworkClientSecure");
                 return;
             }
 
