@@ -43,9 +43,10 @@ class MyCustomWifiManager: public WiFiManager {
 */
 class CheckSelectParameter : public WiFiManagerParameter {
 public:
+    static constexpr uint32_t MAX_SELECT_VALUES = 4;
     String myid;
     String label;
-    std::vector<String> selectvalues;
+    const char* selectvalues[MAX_SELECT_VALUES] = {};
     uint32_t selectlength = 0;
 
     /**
@@ -63,7 +64,7 @@ public:
      * @param len_values Number of values
      * @param maxlen How much memory to reserve, biggest entry of values.
     */
-    CheckSelectParameter(const char *id, const char *placeholder, const char ** values, uint32_t len_values, uint32_t maxlen)
+    CheckSelectParameter(const char *id, const char *placeholder, const char* const* values, uint32_t len_values, uint32_t maxlen)
         : WiFiManagerParameter("") {
         selectInit(id, placeholder, values, len_values, maxlen);
     }
@@ -96,14 +97,13 @@ public:
      * @param len_values Number of values
      * @param maxlen How much memory to reserve, biggest entry of values.
     */
-    void selectInit(const char *id, const char *placeholder, const char ** values, uint32_t len_values, uint32_t maxlen) {
+    void selectInit(const char *id, const char *placeholder, const char* const* values, uint32_t len_values, uint32_t maxlen) {
         myid = id;
         label = placeholder;
-        selectlength = len_values;
-        selectvalues.clear();
+        selectlength = (len_values > MAX_SELECT_VALUES) ? MAX_SELECT_VALUES : len_values;
 
-        for (uint32_t i = 0; i < len_values; i++) {
-            selectvalues.push_back(values[i]);
+        for (uint32_t i = 0; i < MAX_SELECT_VALUES; i++) {
+            selectvalues[i] = (i < selectlength && values != nullptr) ? values[i] : nullptr;
         }
 
         if (_value != nullptr) {
@@ -114,8 +114,8 @@ public:
         memset(_value, 0, maxlen + 1);
         _length = static_cast<int>(maxlen);
 
-        if (len_values > 0 && values[0] != nullptr) {
-            strncpy(_value, values[0], maxlen);
+        if (selectlength > 0 && selectvalues[0] != nullptr) {
+            strncpy(_value, selectvalues[0], maxlen);
             _value[maxlen] = '\0';
         }
     }
@@ -130,12 +130,18 @@ public:
         pre_select += "<br/><label for='" + myid + "'>" + label + "</label>";
         pre_select += "<select name='" + myid + "' id='" + myid + "'>";
 
-        for (const String &value : selectvalues) {
-            String selected = "";
-            if (_value != nullptr && value == _value) {
-                selected = " selected";
+        for (uint32_t i = 0; i < selectlength; i++) {
+            if (selectvalues[i] == nullptr) {
+                continue;
             }
-            pre_select += "<option value='" + value + "'" + selected + ">" + value + "</option>";
+            const char *selected = (_value != nullptr && strcmp(_value, selectvalues[i]) == 0) ? " selected" : "";
+            pre_select += "<option value='";
+            pre_select += selectvalues[i];
+            pre_select += "'";
+            pre_select += selected;
+            pre_select += ">";
+            pre_select += selectvalues[i];
+            pre_select += "</option>";
         }
         pre_select += "</select>";
 
@@ -153,7 +159,7 @@ public:
     
     EnableDisableParameter(const char *id, const char *placeholder, bool default_enabled = false)
         : CheckSelectParameter() {
-        const char* endis[] = {"disabled", "enabled"};
+        static const char* const endis[] = {"disabled", "enabled"};
         selectInit(id, placeholder, endis, 2, 10);
         if (default_enabled) {
             setValue("enabled", 10);
