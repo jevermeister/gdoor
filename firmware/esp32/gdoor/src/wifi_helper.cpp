@@ -16,6 +16,7 @@
  */
 #include "defines.h"
 #include "wifi_helper.h"
+#include <esp_wifi.h>
 #include <WiFiManager.h>
 #include <LittleFS.h>
 #include "printer_helper.h"
@@ -168,6 +169,110 @@ namespace WIFI_HELPER { //Namespace as we can only use it once
     CheckSelectParameter custom_rx_pin("param_7", "RX Input", rx_pin_select_values, RX_PIN_CHOICES_LEN, 40); 
     CheckSelectParameter custom_rx_sens("param_8", "IO22 Sensitivity", rx_sensitivity_select_values, RX_SENS_CHOICES_LEN, 40); 
 
+    void force_best_bssid_for_current_ssid() {
+        if (WiFi.status() != WL_CONNECTED) {
+            JSONPRINT("WiFi not connected, skipping BSSID optimization");
+            return;
+        }
+
+        wifi_config_t conf;
+        memset(&conf, 0, sizeof(conf));
+
+        if (esp_wifi_get_config(WIFI_IF_STA, &conf) != ESP_OK) {
+            JSONPRINT("Could not read saved WiFi config");
+            return;
+        }
+
+        String target_ssid = String(reinterpret_cast<const char*>(conf.sta.ssid));
+        String target_pass = String(reinterpret_cast<const char*>(conf.sta.password));
+
+        if (target_ssid.length() == 0) {
+            JSONPRINT("No saved SSID, skipping BSSID optimization");
+            return;
+        }
+
+        JSONPRINT("Scanning for best BSSID for SSID: " + target_ssid);
+
+        int best_index = -1;
+        int best_rssi = -1000;
+
+        int n = WiFi.scanNetworks(false, false);
+
+        for (int i = 0; i < n; i++) {
+            if (WiFi.SSID(i) == target_ssid) {
+                String msg = "Candidate BSSID ";
+                msg += WiFi.BSSIDstr(i);
+                msg += " CH ";
+                msg += WiFi.channel(i);
+                msg += " RSSI ";
+                msg += WiFi.RSSI(i);
+                JSONPRINT(msg);
+
+                if (WiFi.RSSI(i) > best_rssi) {
+                    best_rssi = WiFi.RSSI(i);
+                    best_index = i;
+                }
+            }
+        }
+
+        if (best_index < 0) {
+            JSONPRINT("No matching SSID found during scan");
+            WiFi.scanDelete();
+            return;
+        }
+
+        String current_bssid = WiFi.BSSIDstr();
+        String best_bssid_str = WiFi.BSSIDstr(best_index);
+        int32_t best_channel = WiFi.channel(best_index);
+        uint8_t best_bssid[6];
+
+        memcpy(best_bssid, WiFi.BSSID(best_index), 6);
+
+        String msg = "Current BSSID ";
+        msg += current_bssid;
+        msg += ", best BSSID ";
+        msg += best_bssid_str;
+        msg += ", RSSI ";
+        msg += best_rssi;
+        JSONPRINT(msg);
+
+        if (current_bssid == best_bssid_str) {
+            JSONPRINT("Already connected to best BSSID");
+            WiFi.scanDelete();
+            return;
+        }
+
+        WiFi.disconnect(false, false);
+        delay(500);
+
+        JSONPRINT("Reconnecting to selected BSSID");
+
+        WiFi.begin(
+            target_ssid.c_str(),
+            target_pass.c_str(),
+            best_channel,
+            best_bssid,
+            true
+        );
+
+        unsigned long start = millis();
+        while (WiFi.status() != WL_CONNECTED && millis() - start < 20000) {
+            delay(250);
+        }
+
+        if (WiFi.status() == WL_CONNECTED) {
+            msg = "Reconnected to BSSID ";
+            msg += WiFi.BSSIDstr();
+            msg += " RSSI ";
+            msg += WiFi.RSSI();
+            JSONPRINT(msg);
+        } else {
+            JSONPRINT("BSSID-specific reconnect failed");
+        }
+
+        WiFi.scanDelete();
+    }
+    
     /**
      * Internal function which creates and writes a file to LittleFS.
      * @param filename Filename
@@ -343,7 +448,9 @@ namespace WIFI_HELPER { //Namespace as we can only use it once
         std::vector<const char *> menu = {"wifi","param","sep","update"};
         wifiManager.setMenu(menu);
         wifiManager.setDebugOutput(debug());
+        wifiManager.setCleanConnect(true);
         wifiManager.autoConnect(DEFAULT_WIFI_SSID, DEFAULT_WIFI_PASSWORD);
+        force_best_bssid_for_current_ssid();
         wifiManager.startWebPortal();
     }
 
