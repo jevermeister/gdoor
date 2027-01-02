@@ -16,6 +16,8 @@
  */
 #include "defines.h"
 #include "wifi_helper.h"
+#include "diag_helper.h"
+#include "mqtt_helper.h"
 #include <esp_wifi.h>
 #include <WebServer.h>
 #include <WiFiManager.h>
@@ -314,30 +316,56 @@ namespace WIFI_HELPER { //Namespace as we can only use it once
         }
     };
 
+    struct WifiRamStorageGuard {
+        bool active = false;
+        WifiRamStorageGuard() {
+            active = (esp_wifi_set_storage(WIFI_STORAGE_RAM) == ESP_OK);
+        }
+        ~WifiRamStorageGuard() {
+            if (active) {
+                esp_wifi_set_storage(WIFI_STORAGE_FLASH);
+            }
+        }
+    };
+
     bool shouldSaveConfig = false;
     std::atomic<bool> wifi_needs_unpin{false};
     unsigned long last_wifi_recovery_ms = 0;
+
+    char saved_mqtt_password[MQTT_PASSWORD_MAX_LEN + 1] = {};
+    char saved_web_password[WEB_AUTH_PASSWORD_MAX_LEN + 1] = {};
 
     const char* rx_pin_select_values[] = RX_PIN_CHOICES;    
     const char* rx_sensitivity_select_values[] = RX_SENS_CHOICES;    
 
     MyCustomWifiManager wifiManager;
     // Parameter index order must match param_<idx> IDs used by WiFiManager::doParamSave()!
+    // Password fields always render empty (value='') so stored secrets are never exposed in HTML.
     WiFiManagerParameter   custom_mqtt_server("mqtt_server", "MQTT Server (host or mqtts://host)", DEFAULT_MQTT_SERVER, MQTT_SERVER_MAX_LEN);
     WiFiManagerParameter   custom_mqtt_port("mqtt_port", "MQTT Port (1883 plain / 8883 TLS)", DEFAULT_MQTT_PORT, MQTT_PORT_MAX_LEN, "type='number' min=1 max=65535");
     EnableDisableParameter custom_mqtt_tls("param_2", "MQTT TLS (requires Root CA)");
     NullableParameter      custom_mqtt_user("mqtt_user", "MQTT Username (optional)", "", MQTT_USER_MAX_LEN);
-    NullableParameter      custom_mqtt_password("mqtt_password", "MQTT Password (optional)", "", MQTT_PASSWORD_MAX_LEN, "type='password'");
+    NullableParameter      custom_mqtt_password("mqtt_password", "MQTT Password (empty=keep, -=clear)", "", MQTT_PASSWORD_MAX_LEN, "type='password'");
     WiFiManagerParameter   custom_mqtt_topic_bus_rx("mqtt_topic_bus_rx", "MQTT Topic - from bus", DEFAULT_MQTT_TOPIC_BUS_RX, MQTT_TOPIC_MAX_LEN);
     WiFiManagerParameter   custom_mqtt_topic_bus_tx("mqtt_topic_bus_tx", "MQTT Topic - to bus", DEFAULT_MQTT_TOPIC_BUS_TX, MQTT_TOPIC_MAX_LEN);
     EnableDisableParameter custom_ha_discovery("param_7", "Home Assistant Discovery", true);
     EnableDisableParameter custom_debug("param_8", "Debug Mode");
     CheckSelectParameter   custom_rx_pin("param_9", "RX Input", rx_pin_select_values, RX_PIN_CHOICES_LEN, 40); 
     CheckSelectParameter   custom_rx_sens("param_10", "IO22 Sensitivity", rx_sensitivity_select_values, RX_SENS_CHOICES_LEN, 40);
-    NullableParameter      custom_web_password("web_password", "Web Admin Password (user: admin, empty=off)", DEFAULT_WEB_AUTH_PASSWORD, WEB_AUTH_PASSWORD_MAX_LEN, "type='password'");
+    NullableParameter      custom_web_password("web_password", "Web Admin Password (user: admin; empty=keep, -=clear)", "", WEB_AUTH_PASSWORD_MAX_LEN, "type='password'");
 
     const char* get_web_password() {
-        return custom_web_password.getNullableValue();
+        return (saved_web_password[0] != '\0') ? saved_web_password : nullptr;
+    }
+
+    void scrub_buffer(char* buf, size_t len) {
+        if (buf == nullptr) {
+            return;
+        }
+        volatile char* v = buf;
+        for (size_t i = 0; i < len; i++) {
+            v[i] = 0;
+        }
     }
 
     bool is_config_portal_active() {
@@ -383,10 +411,10 @@ namespace WIFI_HELPER { //Namespace as we can only use it once
     }
 
     /**
-     * Configures ESP-IDF native all-channel scan sorted by RSSI and migrates any
-     * previously persisted BSSID/channel pinning out of NVS.
+     * Migrates any previously persisted BSSID/channel pinning out of NVS.
+     * Must be called AFTER WiFi driver initialization (e.g., after autoConnect()).
      */
-    void configure_native_best_ap_policy() {
+    void migrate_saved_ap_policy() {
         WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
         WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
 
@@ -407,7 +435,8 @@ namespace WIFI_HELPER { //Namespace as we can only use it once
             conf.sta.channel = 0;
             conf.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
             conf.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
-            if (esp_wifi_set_config(WIFI_IF_STA, &conf) == ESP_OK) {
+            if (esp_wifi_set_storage(WIFI_STORAGE_FLASH) == ESP_OK &&
+                esp_wifi_set_config(WIFI_IF_STA, &conf) == ESP_OK) {
                 JSONPRINT("Migrated saved WiFi config to unpinned ALL_CHANNEL_SCAN + BY_SIGNAL");
             }
         }
@@ -415,9 +444,13 @@ namespace WIFI_HELPER { //Namespace as we can only use it once
 
     /**
      * Clears any temporary RAM-only BSSID/channel lock so auto-reconnect can roam freely.
+     * Uses explicit WIFI_STORAGE_RAM guard so NVS flash is never written on disconnect.
      */
     void clear_ram_bssid_pin() {
-        WiFi.persistent(false);
+        WifiRamStorageGuard ram_guard;
+        if (!ram_guard.active) {
+            return;
+        }
         wifi_config_t conf;
         memset(&conf, 0, sizeof(conf));
         if (esp_wifi_get_config(WIFI_IF_STA, &conf) != ESP_OK) {
@@ -429,14 +462,16 @@ namespace WIFI_HELPER { //Namespace as we can only use it once
             conf.sta.channel = 0;
             conf.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
             conf.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
-            esp_wifi_set_config(WIFI_IF_STA, &conf);
-            JSONDEBUG("Cleared temporary RAM BSSID/channel pin");
+            if (esp_wifi_set_config(WIFI_IF_STA, &conf) == ESP_OK) {
+                JSONDEBUG("Cleared temporary RAM BSSID/channel pin");
+            }
         }
     }
 
     void on_wifi_event(WiFiEvent_t event, WiFiEventInfo_t info) {
-        (void)info;
         if (event == WiFiEvent_t::ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
+            DIAG::stats.wifi_disc.fetch_add(1);
+            DIAG::stats.last_wifi_reason.store(info.wifi_sta_disconnected.reason);
             wifi_needs_unpin.store(true);
         }
     }
@@ -483,6 +518,13 @@ namespace WIFI_HELPER { //Namespace as we can only use it once
         uint8_t current_bssid[6];
         memcpy(current_bssid, cur_bssid_ptr, sizeof(current_bssid));
         int32_t current_rssi = WiFi.RSSI();
+        if (current_rssi >= WIFI_BSSID_GOOD_RSSI_DBM) {
+            char msg[96];
+            snprintf(msg, sizeof(msg), "Current RSSI %ld dBm >= %d dBm; skipping BSSID scan",
+                     static_cast<long>(current_rssi), WIFI_BSSID_GOOD_RSSI_DBM);
+            JSONPRINT(msg);
+            return;
+        }
 
         char logbuf[128];
         snprintf(logbuf, sizeof(logbuf), "Scanning for best BSSID (current RSSI %ld dBm)", static_cast<long>(current_rssi));
@@ -578,7 +620,12 @@ namespace WIFI_HELPER { //Namespace as we can only use it once
                  static_cast<long>(best_channel), static_cast<long>(best_rssi));
         JSONPRINT(logbuf);
 
-        WiFi.persistent(false);
+        // Explicit RAM storage guard so temporary BSSID pinning is never persisted to NVS
+        WifiRamStorageGuard ram_guard;
+        if (!ram_guard.active) {
+            JSONPRINT("WARNING: Could not switch WiFi storage to RAM; skipping BSSID switch");
+            return;
+        }
         WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
         WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
 
@@ -725,7 +772,7 @@ namespace WIFI_HELPER { //Namespace as we can only use it once
 
     /** Returns MQTT Password*/
     const char* mqtt_password() {
-        return custom_mqtt_password.getNullableValue();
+        return (saved_mqtt_password[0] != '\0') ? saved_mqtt_password : nullptr;
     }
 
     /** Returns MQTT topic where bus data is sent to (bus rx, MQTT tx)*/
@@ -752,7 +799,7 @@ namespace WIFI_HELPER { //Namespace as we can only use it once
 
     /** Returns true if Tasmota-style WebPortal HTTP Basic Auth is enabled */
     bool web_auth_enabled() {
-        return custom_web_password.getNullableValue() != nullptr;
+        return get_web_password() != nullptr;
     }
 
     /** Clears persisted Web Admin Password via Serial recovery and restarts */
@@ -763,6 +810,7 @@ namespace WIFI_HELPER { //Namespace as we can only use it once
             }
             LittleFS.end();
         }
+        scrub_buffer(saved_web_password, sizeof(saved_web_password));
         custom_web_password.setValue("", WEB_AUTH_PASSWORD_MAX_LEN);
         if (DEFAULT_WEB_AUTH_PASSWORD[0] != '\0') {
             JSONPRINT("Web Admin Password cleared via Serial (note: build-time DEFAULT_WEB_AUTH_PASSWORD is set); restarting");
@@ -801,10 +849,40 @@ namespace WIFI_HELPER { //Namespace as we can only use it once
         return RX_SENS_MED_NUM;
     }
 
+    static void apply_secret_field(const char* submitted, const char* path, char* saved, size_t saved_size) {
+        if (submitted == nullptr || submitted[0] == '\0') {
+            return; // Empty input keeps existing secret
+        }
+        if (strcmp(submitted, "-") == 0) {
+            scrub_buffer(saved, saved_size);
+            if (LittleFS.exists(path)) {
+                LittleFS.remove(path);
+            }
+            return;
+        }
+        size_t len = strnlen(submitted, saved_size - 1);
+        scrub_buffer(saved, saved_size);
+        memcpy(saved, submitted, len);
+        saved[len] = '\0';
+        save_config_file(path, saved);
+    }
+
     void setup() {
         String filevalue;
 
-        bool filesystem_mounted = LittleFS.begin(true);
+        scrub_buffer(saved_mqtt_password, sizeof(saved_mqtt_password));
+        scrub_buffer(saved_web_password, sizeof(saved_web_password));
+        if (DEFAULT_WEB_AUTH_PASSWORD[0] != '\0') {
+            strncpy(saved_web_password, DEFAULT_WEB_AUTH_PASSWORD, WEB_AUTH_PASSWORD_MAX_LEN);
+            saved_web_password[WEB_AUTH_PASSWORD_MAX_LEN] = '\0';
+        }
+
+        // Try mounting without formatting first so transient errors never wipe config/CA
+        bool filesystem_mounted = LittleFS.begin(false);
+        if (!filesystem_mounted) {
+            JSONPRINT("WARNING: LittleFS mount failed; attempting format");
+            filesystem_mounted = LittleFS.begin(true);
+        }
         if (filesystem_mounted) {
             if (read_config_file("/custom_mqtt_server", &filevalue, MQTT_SERVER_MAX_LEN)) {
                 custom_mqtt_server.setValue(filevalue.c_str(), MQTT_SERVER_MAX_LEN);
@@ -825,7 +903,8 @@ namespace WIFI_HELPER { //Namespace as we can only use it once
             }
 
             if (read_config_file("/custom_mqtt_password", &filevalue, MQTT_PASSWORD_MAX_LEN)) {
-                custom_mqtt_password.setValue(filevalue.c_str(), MQTT_PASSWORD_MAX_LEN);
+                strncpy(saved_mqtt_password, filevalue.c_str(), MQTT_PASSWORD_MAX_LEN);
+                saved_mqtt_password[MQTT_PASSWORD_MAX_LEN] = '\0';
             }
 
             if (read_config_file("/custom_mqtt_topic_bus_rx", &filevalue, MQTT_TOPIC_MAX_LEN)) {
@@ -855,7 +934,8 @@ namespace WIFI_HELPER { //Namespace as we can only use it once
             }
 
             if (read_config_file("/custom_web_password", &filevalue, WEB_AUTH_PASSWORD_MAX_LEN)) {
-                custom_web_password.setValue(filevalue.c_str(), WEB_AUTH_PASSWORD_MAX_LEN);
+                strncpy(saved_web_password, filevalue.c_str(), WEB_AUTH_PASSWORD_MAX_LEN);
+                saved_web_password[WEB_AUTH_PASSWORD_MAX_LEN] = '\0';
             }
 
             LittleFS.end();
@@ -890,6 +970,17 @@ namespace WIFI_HELPER { //Namespace as we can only use it once
                     is_config_portal_active,
                     get_soft_ap_ip
                 ));
+                // Protected lightweight JSON diagnostics (zero continuous runtime/MQTT overhead)
+                wifiManager.server->on("/diag", HTTP_GET, []() {
+                    if (!wifiManager.server) {
+                        return;
+                    }
+                    char buf[640];
+                    int32_t rssi = (WiFi.status() == WL_CONNECTED) ? WiFi.RSSI() : 0;
+                    DIAG::format_json(buf, sizeof(buf), MQTT_HELPER::is_connected(), MQTT_HELPER::outbox_count(), rssi);
+                    wifiManager.server->sendHeader(F("Cache-Control"), F("no-store"));
+                    wifiManager.server->send(200, F("application/json"), buf);
+                });
             }
         });
 
@@ -914,9 +1005,11 @@ namespace WIFI_HELPER { //Namespace as we can only use it once
         wifiManager.setCleanConnect(true);
 
         WiFi.onEvent(on_wifi_event, WiFiEvent_t::ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
-        configure_native_best_ap_policy();
+        WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+        WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
 
         wifiManager.autoConnect(DEFAULT_WIFI_SSID, DEFAULT_WIFI_PASSWORD);
+        migrate_saved_ap_policy();
         optimize_best_bssid_for_current_ssid();
         // Ignore disconnect event triggered intentionally during BSSID switch above
         wifi_needs_unpin.store(false);
@@ -952,18 +1045,16 @@ namespace WIFI_HELPER { //Namespace as we can only use it once
                 save_config_file("/custom_mqtt_port", custom_mqtt_port.getValue());
                 save_config_file("/custom_mqtt_tls", custom_mqtt_tls.getValue());
                 save_config_file("/custom_mqtt_user", custom_mqtt_user.getValue());
-                save_config_file("/custom_mqtt_password", custom_mqtt_password.getValue());
+                apply_secret_field(custom_mqtt_password.getValue(), "/custom_mqtt_password", saved_mqtt_password, sizeof(saved_mqtt_password));
+                custom_mqtt_password.setValue("", MQTT_PASSWORD_MAX_LEN);
                 save_config_file("/custom_mqtt_topic_bus_rx", custom_mqtt_topic_bus_rx.getValue());
                 save_config_file("/custom_mqtt_topic_bus_tx", custom_mqtt_topic_bus_tx.getValue());
                 save_config_file("/custom_ha_discovery", custom_ha_discovery.getValue());
                 save_config_file("/custom_debug", custom_debug.getValue());
                 save_config_file("/custom_rx_pin", custom_rx_pin.getValue());
                 save_config_file("/custom_rx_sens", custom_rx_sens.getValue());
-                if (custom_web_password.getNullableValue() != nullptr) {
-                    save_config_file("/custom_web_password", custom_web_password.getValue());
-                } else if (LittleFS.exists("/custom_web_password")) {
-                    LittleFS.remove("/custom_web_password");
-                }
+                apply_secret_field(custom_web_password.getValue(), "/custom_web_password", saved_web_password, sizeof(saved_web_password));
+                custom_web_password.setValue("", WEB_AUTH_PASSWORD_MAX_LEN);
                 LittleFS.end();
                 ESP.restart();
             } else {

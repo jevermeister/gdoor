@@ -16,6 +16,7 @@
  */
 #include "defines.h"
 #include "mqtt_helper.h"
+#include "diag_helper.h"
 #include "printer_helper.h"
 #include "gdoor_data.h"
 #include <MQTT.h>
@@ -28,7 +29,6 @@
 #include <cstring>
 #include <new>
 #include <strings.h>
-#include <time.h>
 
 #if __has_include("mqtt_ca_cert.h")
 #include "mqtt_ca_cert.h"
@@ -95,6 +95,14 @@ char* MQTT_PRINTER::read() {
 }
 
 namespace MQTT_HELPER { //Namespace as we can only use it once
+    struct OutboxItem {
+        char payload[MQTT_OUTBOX_PAYLOAD_MAX + 1];
+        unsigned long queued_ms;
+        unsigned long next_try_ms;
+        uint8_t attempts;
+        bool send_idle_after;
+    };
+
     WiFiClient plainClient;
     NetworkClientSecure* secureClient = nullptr;
     MQTTClient mqttClient(MQTT_READ_BUF_SIZE, MQTT_WRITE_BUF_SIZE);
@@ -108,7 +116,7 @@ namespace MQTT_HELPER { //Namespace as we can only use it once
     char safe_rx_topic[MQTT_TOPIC_MAX_LEN + 1] = DEFAULT_MQTT_TOPIC_BUS_TX;
     char safe_tx_topic[MQTT_TOPIC_MAX_LEN + 1] = DEFAULT_MQTT_TOPIC_BUS_RX;
     const char* rx_topic_name = safe_rx_topic; // Which callback topic (to bus)
-    const char* tx_topic_name = safe_tx_topic; // Outgoing bus topic for HA discovery
+    const char* tx_topic_name = safe_tx_topic; // Validated outgoing bus topic
 
     const char* user = nullptr;     // Username
     const char* password = nullptr; // Password
@@ -117,15 +125,20 @@ namespace MQTT_HELPER { //Namespace as we can only use it once
 
     MQTT_PRINTER printer(&mqttClient); // Printer, so that code can use the Arduino print functions
 
+    OutboxItem outbox[MQTT_OUTBOX_SLOTS];
+    uint8_t outbox_head = 0;
+    uint8_t outbox_tail = 0;
+    uint8_t outbox_len = 0;
+
     String received_mqtt_payload; // Global variable which stores received MQTT payload
     String empty("");             // Empty string, useful as global and fixed allocated value
     String availability_topic;    // Topic where availability is shown
+    String last_sta_ip;           // Track IP to ignore redundant GOT_IP events
 
     bool new_string_available = false;
     bool needs_connect = true;
     bool new_connection_established = false;
     bool has_attempted_connect = false;
-    bool sntp_started = false;
     bool ha_discovery_enabled = true;
     bool ha_online = false;
 
@@ -361,6 +374,96 @@ namespace MQTT_HELPER { //Namespace as we can only use it once
         availability_topic = "homeassistant/sensor/gdoor/data/config/" + mac_under;
     }
 
+    void record_tls_error() {
+        if (tls_enabled && secureClient != nullptr) {
+            char tls_err[128] = {};
+            int err_code = secureClient->lastError(tls_err, sizeof(tls_err));
+            DIAG::stats.last_tls_err = static_cast<int32_t>(err_code);
+            if (err_code != 0) {
+                for (size_t i = 0; tls_err[i] != '\0'; i++) {
+                    if (tls_err[i] == '"' || tls_err[i] == '\\' || tls_err[i] == '\r' || tls_err[i] == '\n') {
+                        tls_err[i] = ' ';
+                    }
+                }
+                char tmsg[192];
+                snprintf(tmsg, sizeof(tmsg), "TLS lastError=%d %s", err_code, tls_err);
+                JSONPRINT(tmsg);
+            }
+        }
+    }
+
+    bool publish_direct_no_serial(const char* payload) {
+        if (payload == nullptr || payload[0] == '\0' || tx_topic_name[0] == '\0') {
+            return false;
+        }
+        if (!mqttClient.connected()) {
+            DIAG::stats.drop_nc += 1;
+            return false;
+        }
+        DIAG::stats.pub_try += 1;
+        bool ok = mqttClient.publish(tx_topic_name, payload);
+        if (ok) {
+            DIAG::stats.pub_ok += 1;
+        } else {
+            DIAG::stats.pub_fail += 1;
+            DIAG::stats.last_mqtt_err = static_cast<int16_t>(mqttClient.lastError());
+            record_tls_error();
+        }
+        return ok;
+    }
+
+    void publish_idle_after_event() {
+        GDOOR_DATA_PROTOCOL idle_msg(NULL, true);
+        printer.print("{");
+        printer.print(idle_msg);
+        printer.println("}");
+        publish_direct(printer.read());
+    }
+
+    void evict_expired_outbox(unsigned long now) {
+        while (outbox_len > 0 && (now - outbox[outbox_head].queued_ms > MQTT_OUTBOX_TTL_MS)) {
+            outbox_head = static_cast<uint8_t>((outbox_head + 1) % MQTT_OUTBOX_SLOTS);
+            outbox_len -= 1;
+            DIAG::stats.drop_ttl += 1;
+        }
+    }
+
+    void drain_outbox(unsigned long now) {
+        evict_expired_outbox(now);
+        if (outbox_len == 0 || !mqttClient.connected()) {
+            return;
+        }
+
+        OutboxItem& head = outbox[outbox_head];
+        if (static_cast<int32_t>(now - head.next_try_ms) < 0) {
+            return;
+        }
+
+        DIAG::stats.pub_try += 1;
+        bool ok = mqttClient.publish(tx_topic_name, head.payload, false, 1);
+        if (ok) {
+            DIAG::stats.pub_ok += 1;
+            bool send_idle = head.send_idle_after;
+            outbox_head = static_cast<uint8_t>((outbox_head + 1) % MQTT_OUTBOX_SLOTS);
+            outbox_len -= 1;
+            if (send_idle) {
+                publish_idle_after_event();
+            }
+        } else {
+            DIAG::stats.pub_fail += 1;
+            DIAG::stats.last_mqtt_err = static_cast<int16_t>(mqttClient.lastError());
+            record_tls_error();
+            head.attempts += 1;
+            if (head.attempts >= MQTT_OUTBOX_MAX_ATTEMPTS) {
+                outbox_head = static_cast<uint8_t>((outbox_head + 1) % MQTT_OUTBOX_SLOTS);
+                outbox_len -= 1;
+                DIAG::stats.drop_retry += 1;
+            } else {
+                head.next_try_ms = now + MQTT_OUTBOX_RETRY_MS;
+            }
+        }
+    }
+
     /**
      * Publishes Home Assistant MQTT discovery configuration with JSON escaping.
     */
@@ -445,6 +548,8 @@ namespace MQTT_HELPER { //Namespace as we can only use it once
 
     /**
      * Setup MQTT (plain TCP or TLS with Root CA verification).
+     * Note: SNTP (configTime) is intentionally omitted because CONFIG_MBEDTLS_HAVE_TIME_DATE
+     * is disabled in the prebuilt Arduino-ESP32 3.3.x SDK libraries.
     */
     void setup(const char* server, int port, bool use_tls, bool enable_ha_discovery, const char* username, const char* pw, const char* rx_topic, const char* tx_topic) {
         WiFi.onEvent(on_wifi_event, WiFiEvent_t::ARDUINO_EVENT_WIFI_STA_GOT_IP);
@@ -463,6 +568,11 @@ namespace MQTT_HELPER { //Namespace as we can only use it once
 
         parse_broker_endpoint(server, port, use_tls);
         update_availability_and_client_id();
+
+        outbox_head = 0;
+        outbox_tail = 0;
+        outbox_len = 0;
+        last_sta_ip = "";
 
         tls_ready = false;
         Client* transport = &plainClient;
@@ -533,18 +643,18 @@ namespace MQTT_HELPER { //Namespace as we can only use it once
             if (tls_enabled && secureClient != nullptr) {
                 secureClient->stop();
             }
+            DIAG::stats.mqtt_disc += 1;
             needs_connect = true;
             new_connection_established = false;
+            last_sta_ip = "";
         }
 
         if (wifi_got_ip.exchange(false)) {
-            needs_connect = true;
-            has_attempted_connect = false;
-            reconnect_delay_ms = MQTT_RECONNECT_INITIAL_MS;
-            if (!sntp_started) {
-                configTime(0, 0, "pool.ntp.org", "time.cloudflare.com");
-                sntp_started = true;
-                JSONDEBUG("Started non-blocking SNTP time sync");
+            String cur_ip = WiFi.localIP().toString();
+            if (!mqttClient.connected() || cur_ip != last_sta_ip) {
+                needs_connect = true;
+                has_attempted_connect = false;
+                reconnect_delay_ms = MQTT_RECONNECT_INITIAL_MS;
             }
         }
 
@@ -558,12 +668,6 @@ namespace MQTT_HELPER { //Namespace as we can only use it once
 
         if (WiFi.getMode() != WIFI_MODE_STA || WiFi.status() != WL_CONNECTED) {
             return;
-        }
-
-        if (!sntp_started) {
-            configTime(0, 0, "pool.ntp.org", "time.cloudflare.com");
-            sntp_started = true;
-            JSONDEBUG("Started non-blocking SNTP time sync");
         }
 
         const unsigned long now = millis();
@@ -588,9 +692,7 @@ namespace MQTT_HELPER { //Namespace as we can only use it once
                 }
             }
 
-            has_attempted_connect = true;
-            last_connect_attempt_ms = now;
-
+            unsigned long connect_start = millis();
             JSONDEBUG("Attempting MQTT connection");
             update_availability_and_client_id();
             if (ha_discovery_enabled) {
@@ -598,44 +700,63 @@ namespace MQTT_HELPER { //Namespace as we can only use it once
             } else {
                 mqttClient.clearWill();
             }
+
             if (mqttClient.connect(mqtt_client_id, user, password)) {
+                unsigned long connect_ms = millis() - connect_start;
+                DIAG::stats.mqtt_ok += 1;
+                DIAG::stats.tls_ms_last = static_cast<uint32_t>(connect_ms);
+                if (connect_ms > DIAG::stats.tls_ms_max) {
+                    DIAG::stats.tls_ms_max = static_cast<uint32_t>(connect_ms);
+                }
+                DIAG::stats.last_mqtt_err = 0;
+                DIAG::stats.last_mqtt_rc = static_cast<int16_t>(mqttClient.returnCode());
+                DIAG::stats.last_tls_err = 0;
+                last_sta_ip = WiFi.localIP().toString();
+
                 JSONDEBUG("Successfully connected MQTT");
-                mqttClient.subscribe(rx_topic_name);
+                if (!mqttClient.subscribe(rx_topic_name)) {
+                    DIAG::stats.sub_fail += 1;
+                    JSONPRINT("WARNING: Failed to subscribe to MQTT bus_tx command topic");
+                }
                 if (ha_discovery_enabled) {
-                    mqttClient.subscribe("homeassistant/status");
+                    if (!mqttClient.subscribe("homeassistant/status")) {
+                        DIAG::stats.sub_fail += 1;
+                        JSONPRINT("WARNING: Failed to subscribe to homeassistant/status");
+                    }
                     send_ha_discovery();
                     mqttClient.publish(availability_topic, "online", true, 1);
                 }
 
                 needs_connect = false;
+                has_attempted_connect = false;
                 new_connection_established = true;
-                new_connection_at_ms = now;
-                last_availability_ms = now;
+                new_connection_at_ms = millis();
+                last_availability_ms = new_connection_at_ms;
                 reconnect_delay_ms = MQTT_RECONNECT_INITIAL_MS;
             } else {
+                unsigned long connect_ms = millis() - connect_start;
+                DIAG::stats.mqtt_fail += 1;
+                DIAG::stats.tls_ms_last = static_cast<uint32_t>(connect_ms);
+                if (connect_ms > DIAG::stats.tls_ms_max) {
+                    DIAG::stats.tls_ms_max = static_cast<uint32_t>(connect_ms);
+                }
+                DIAG::stats.last_mqtt_err = static_cast<int16_t>(mqttClient.lastError());
+                DIAG::stats.last_mqtt_rc = static_cast<int16_t>(mqttClient.returnCode());
+
+                // Measure backoff from the END of the failed attempt and log the actual pause
+                uint32_t wait_ms = reconnect_delay_ms;
+                has_attempted_connect = true;
+                last_connect_attempt_ms = millis();
+
                 char msg[160];
                 snprintf(msg, sizeof(msg), "MQTT connect failed (lwmqtt=%d rc=%d retry_in_ms=%lu)",
-                         static_cast<int>(mqttClient.lastError()),
-                         static_cast<int>(mqttClient.returnCode()),
-                         static_cast<unsigned long>(reconnect_delay_ms));
+                         static_cast<int>(DIAG::stats.last_mqtt_err),
+                         static_cast<int>(DIAG::stats.last_mqtt_rc),
+                         static_cast<unsigned long>(wait_ms));
                 JSONPRINT(msg);
 
                 if (tls_enabled && secureClient != nullptr) {
-                    char tls_err[128] = {};
-                    int err_code = secureClient->lastError(tls_err, sizeof(tls_err));
-                    if (err_code != 0) {
-                        for (size_t i = 0; tls_err[i] != '\0'; i++) {
-                            if (tls_err[i] == '"' || tls_err[i] == '\\' || tls_err[i] == '\r' || tls_err[i] == '\n') {
-                                tls_err[i] = ' ';
-                            }
-                        }
-                        char tmsg[192];
-                        snprintf(tmsg, sizeof(tmsg), "TLS lastError=%d %s", err_code, tls_err);
-                        JSONPRINT(tmsg);
-                    }
-                    if (time(nullptr) < 1700000000) {
-                        JSONDEBUG("System clock not yet synced via SNTP (relevant if MBEDTLS_HAVE_TIME_DATE is enabled)");
-                    }
+                    record_tls_error();
                     secureClient->stop(); // Release mbedTLS buffers cleanly
                 }
 
@@ -649,17 +770,24 @@ namespace MQTT_HELPER { //Namespace as we can only use it once
         mqttClient.loop();
         if (!mqttClient.connected()) {
             JSONDEBUG("MQTT lost connection");
+            DIAG::stats.mqtt_disc += 1;
+            DIAG::stats.last_mqtt_err = static_cast<int16_t>(mqttClient.lastError());
+            record_tls_error();
             if (tls_enabled && secureClient != nullptr) {
                 secureClient->stop();
             }
             needs_connect = true;
             new_connection_established = false;
-            last_connect_attempt_ms = now;
             has_attempted_connect = true;
+            last_connect_attempt_ms = millis();
+            reconnect_delay_ms = MQTT_RECONNECT_INITIAL_MS;
         } else {
+            drain_outbox(millis());
+
             if (ha_discovery_enabled) {
-                if (now - last_availability_ms >= MQTT_AVAILABILITY_INTERVAL_MS) {
-                    last_availability_ms = now;
+                unsigned long post_now = millis();
+                if (post_now - last_availability_ms >= MQTT_AVAILABILITY_INTERVAL_MS) {
+                    last_availability_ms = post_now;
                     mqttClient.publish(availability_topic, "online", true, 1);
                 }
 
@@ -669,12 +797,74 @@ namespace MQTT_HELPER { //Namespace as we can only use it once
                     send_ha_discovery();
                     mqttClient.publish(availability_topic, "online", true, 1);
                     new_connection_established = true;
-                    new_connection_at_ms = now;
+                    new_connection_at_ms = post_now;
                 }
             } else {
                 ha_online = false;
             }
         }
+    }
+
+    /**
+     * Returns validated outgoing bus_rx topic (single source of truth matching HA discovery).
+     */
+    const char* bus_rx_topic() {
+        return tx_topic_name;
+    }
+
+    /**
+     * Prints a valid bus event to Serial and enqueues it for confirmed QoS-1 delivery.
+     * Oversized payloads (e.g., debug raw arrays) bypass the fixed outbox via QoS 0.
+     */
+    bool enqueue_bus_event(const char* payload, bool is_ring) {
+        if (payload == nullptr || payload[0] == '\0') {
+            return false;
+        }
+        PRINT(payload);
+        if (is_ring) {
+            DIAG::stats.ring_count += 1;
+        }
+
+        size_t len = strlen(payload);
+        if (len > MQTT_OUTBOX_PAYLOAD_MAX) {
+            return publish_direct_no_serial(payload);
+        }
+
+        unsigned long now = millis();
+        evict_expired_outbox(now);
+        if (outbox_len >= MQTT_OUTBOX_SLOTS) {
+            DIAG::stats.drop_full += 1;
+            return false;
+        }
+
+        OutboxItem& slot = outbox[outbox_tail];
+        memcpy(slot.payload, payload, len + 1);
+        slot.queued_ms = now;
+        slot.next_try_ms = now;
+        slot.attempts = 0;
+        slot.send_idle_after = true;
+        outbox_tail = static_cast<uint8_t>((outbox_tail + 1) % MQTT_OUTBOX_SLOTS);
+        outbox_len += 1;
+        return true;
+    }
+
+    /**
+     * Prints payload to Serial and sends it immediately with QoS 0 (non-queued).
+     */
+    bool publish_direct(const char* payload) {
+        if (payload == nullptr || payload[0] == '\0') {
+            return false;
+        }
+        PRINT(payload);
+        return publish_direct_no_serial(payload);
+    }
+
+    bool is_connected() {
+        return mqttClient.connected();
+    }
+
+    uint8_t outbox_count() {
+        return outbox_len;
     }
 
     /**

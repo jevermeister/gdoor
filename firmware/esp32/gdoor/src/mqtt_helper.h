@@ -41,6 +41,11 @@ namespace MQTT_HELPER { //Namespace as we can only use it once
     String& receive();
     void loop();
     bool isNewConnection();
+    const char* bus_rx_topic();
+    bool enqueue_bus_event(const char* payload, bool is_ring);
+    bool publish_direct(const char* payload);
+    bool is_connected();
+    uint8_t outbox_count();
 };
 
 #endif

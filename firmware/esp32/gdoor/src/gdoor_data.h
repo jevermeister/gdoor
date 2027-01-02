@@ -26,12 +26,13 @@ extern boolean debug;
 
 class GDOOR_DATA : public Printable { // Class/Struct to collect bus related infos
     public:
-        uint16_t len;
+        uint16_t len = 0;
+        uint16_t raw_len = 0;
         uint8_t data[MAX_WORDLEN];
-        uint16_t raw[MAX_WORDLEN*9];
-        uint8_t valid;
+        uint16_t raw[MAX_RAW_PULSES];
+        uint8_t valid = 0;
 
-        boolean parse(uint16_t *counts, uint16_t len);
+        boolean parse(const uint16_t *counts, uint16_t len);
 
         virtual size_t printTo(Print& p) const {
             size_t r = 0;
@@ -40,7 +41,7 @@ class GDOOR_DATA : public Printable { // Class/Struct to collect bus related inf
             r+= GDOOR_UTILS::print_json_hexstring<uint8_t>(p, "busdata", data, len);
             r+= p.print(", ");
 
-            r+= GDOOR_UTILS::print_json_hexarray<uint16_t>(p, "raw", raw, len*9);
+            r+= GDOOR_UTILS::print_json_hexarray<uint16_t>(p, "raw", raw, raw_len);
             r+= p.print(", ");
 
             r+= GDOOR_UTILS::print_json_bool<uint8_t>(p, "valid", valid);
@@ -85,7 +86,7 @@ class GDOOR_DATA_PROTOCOL : public Printable { // Class/Struct to collect bus hi
                 r+= p.print(", ");
 
                 if(debug) {
-                    r+= GDOOR_UTILS::print_json_hexarray<uint16_t>(p, "raw", this->raw->raw, this->raw->len*9);
+                    r+= GDOOR_UTILS::print_json_hexarray<uint16_t>(p, "raw", this->raw->raw, this->raw->raw_len);
                     r+= p.print(", ");
                 }
             }

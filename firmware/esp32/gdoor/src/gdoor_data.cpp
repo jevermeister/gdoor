@@ -66,7 +66,18 @@ static const char* action_to_str(uint8_t action) {
  * @param len Number of elements in array
  * @return true if parsing was successful
 */
-bool GDOOR_DATA::parse(uint16_t *counts, uint16_t len) {
+bool GDOOR_DATA::parse(const uint16_t *counts, uint16_t len) {
+    this->len = 0;
+    this->raw_len = 0;
+    this->valid = 0;
+
+    if (counts == nullptr || len == 0) {
+        return false;
+    }
+
+    uint16_t count_limit = (len > MAX_RAW_PULSES) ? MAX_RAW_PULSES : len;
+    this->raw_len = count_limit;
+
     uint8_t wordcounter = 0; //Current word index
     uint8_t current_pulsetrain_valid = 1; //If parity or crc fails, this is set to 0
     uint16_t bit_one_thres = 0; //Dynamic Bit 1/0 threshold, based on length of startpulse
@@ -74,9 +85,9 @@ bool GDOOR_DATA::parse(uint16_t *counts, uint16_t len) {
     uint8_t is_startbit = 1; // Flag to indicate current bit is start bit to determine 1/0 threshold based on its width
     uint8_t bitindex = 0; //Current bit index inside current word, loops from 0 to 8 (9bits per word)
 
-    bool success=false;
+    bool success = false;
 
-    for (uint8_t i=0; i<len; i++) {
+    for (uint16_t i = 0; i < count_limit; i++) {
         uint16_t cnt = counts[i];
         uint8_t bit = 0;
         this->raw[i] = cnt;
@@ -87,16 +98,20 @@ bool GDOOR_DATA::parse(uint16_t *counts, uint16_t len) {
         }
 
         // Check that first start bit is at least roughly in our expected range
-        if(is_startbit && cnt < STARTBIT_MIN_LEN) {
+        if (is_startbit && cnt < STARTBIT_MIN_LEN) {
             continue;
         }
 
         // First bit is start bit and we use it to determine
         // length of one bit and zero bit
         if (is_startbit) {
-            bit_one_thres = cnt/BIT_ONE_DIV;
+            bit_one_thres = cnt / BIT_ONE_DIV;
             is_startbit = 0;
         } else { //Normal bit
+            if (wordcounter >= MAX_WORDLEN) {
+                current_pulsetrain_valid = 0;
+                break;
+            }
 
             // We start new receive word so preset the word with value 0
             if (bitindex == 0) {
@@ -122,11 +137,15 @@ bool GDOOR_DATA::parse(uint16_t *counts, uint16_t len) {
             }
 
         } //End normal bit
-    } //End for  
-    
-    if(wordcounter != 0) {
-        //Check last word for crc value
-        if (GDOOR_UTILS::crc(this->data, wordcounter-1) != this->data[wordcounter-1]) {
+    } //End for
+
+    if (bitindex != 0) {
+        current_pulsetrain_valid = 0;
+    }
+
+    if (wordcounter != 0) {
+        //Check last word for crc value (need at least 1 data byte + 1 checksum byte)
+        if (wordcounter < 2 || GDOOR_UTILS::crc(this->data, wordcounter - 1) != this->data[wordcounter - 1]) {
             current_pulsetrain_valid = 0;
         }
         this->len = wordcounter;

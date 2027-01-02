@@ -16,14 +16,15 @@
  */
 #include <Arduino.h>
 #include "src/gdoor.h"
+#include "src/diag_helper.h"
 #include "src/mqtt_helper.h"
 #include "src/wifi_helper.h"
 #include "src/printer_helper.h"
+#include <cstring>
 
 GDOOR_DATA_PROTOCOL gdoor_data_idle(NULL, true);
 
 boolean debug = false; // Global variable to indicate if we are in debug mode (true)
-const char* mqtt_topic_bus_rx = NULL;
 
 /**
  * Function which parses user provided serial input
@@ -46,25 +47,19 @@ boolean parse(String  &input) {
 }
 
 /**
- * Function which outputs bus data via the serial port and MQTT.
- * Depending in debug mode, it may output more data.
- * 
- * In normal mode, it also checks the valid flag and only
- * outputs valid bus messages.
- * @param busmessage The bus message to be send out to the user.
-*/
-void output(GDOOR_DATA_PROTOCOL &busmessage, const char* topic, bool force=false) {
-    if(force || debug || (busmessage.raw != NULL && busmessage.raw->valid)) {
-        MQTT_HELPER::printer.print("{");
-        MQTT_HELPER::printer.print(busmessage);
-        MQTT_HELPER::printer.println("}");
-        MQTT_HELPER::printer.publish((const char*)topic);
-    }
+ * Serializes a bus message into MQTT_HELPER::printer and returns the NUL-terminated buffer.
+ */
+static const char* format_bus_message(GDOOR_DATA_PROTOCOL &busmessage) {
+    MQTT_HELPER::printer.print("{");
+    MQTT_HELPER::printer.print(busmessage);
+    MQTT_HELPER::printer.println("}");
+    return MQTT_HELPER::printer.read();
 }
 
 void setup() {
     Serial.begin(115200);
     Serial.setTimeout(1);
+    DIAG::init();
     JSONDEBUG("GDoor Setup start");
     
     WIFI_HELPER::setup();
@@ -80,7 +75,6 @@ void setup() {
     GDOOR::setRxThreshold(PIN_RX_THRESH, WIFI_HELPER::rx_sensitivity());
     GDOOR::setup(PIN_TX, PIN_TX_EN, WIFI_HELPER::rx_pin());
 
-    mqtt_topic_bus_rx = WIFI_HELPER::mqtt_topic_bus_rx();
     debug = WIFI_HELPER::debug();
 
     JSONDEBUG("GDoor Setup done");
@@ -98,18 +92,20 @@ void loop() {
 
     // Output bus idle message on new MQTT connections to set a defined state
     if(MQTT_HELPER::isNewConnection()) {
-        output(gdoor_data_idle, mqtt_topic_bus_rx, true);
+        MQTT_HELPER::publish_direct(format_bus_message(gdoor_data_idle));
     }
     if(rx_data != NULL) {
         JSONDEBUG("Received data from bus");
         GDOOR_DATA_PROTOCOL busmessage = GDOOR_DATA_PROTOCOL(rx_data);
-        output(busmessage, mqtt_topic_bus_rx);
-        JSONDEBUG("Output bus data via Serial and MQTT, done");
-        // Output idle message after published bus message, to reset values so that
-        // home automation can trigger again
-        if (debug || rx_data->valid) {
-            output(gdoor_data_idle, mqtt_topic_bus_rx, true);
+        if (rx_data->valid) {
+            bool is_ring = (strcmp(busmessage.action, "BUTTON_RING") == 0 ||
+                            strcmp(busmessage.action, "BUTTON_FLOOR") == 0);
+            MQTT_HELPER::enqueue_bus_event(format_bus_message(busmessage), is_ring);
+        } else if (debug) {
+            MQTT_HELPER::publish_direct(format_bus_message(busmessage));
+            MQTT_HELPER::publish_direct(format_bus_message(gdoor_data_idle));
         }
+        JSONDEBUG("Output bus data via Serial and MQTT, done");
 
     } else if (!GDOOR::active()) { // Neither RX nor TX active,
         String str_received("");
